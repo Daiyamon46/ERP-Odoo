@@ -62,16 +62,28 @@ async function odooSearchRead({ uid, model, domain, fields, limit = 200 }) {
 }
 
 // -----------------------
+// Helper functions
+// -----------------------
+function extractBudgetTH(text) {
+  const t = String(text || "");
+  const m = t.match(/(\d[\d,\.]*)\s*(บาท|฿)?/);
+  if (m) {
+    const num = Number(m[1].replace(/,/g, ""));
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  if (t.includes("หมื่น")) return 10000;
+  if (t.includes("แสน")) return 100000;
+  return null;
+}
+
+// -----------------------
 // REST endpoints
 // -----------------------
 
-// 1) All products
-// GET /products?limit=200
 app.get("/products", async (req, res) => {
   try {
     const limit = Number(req.query.limit ?? 200);
     const uid = await authenticate();
-
     const products = await odooSearchRead({
       uid,
       model: "product.product",
@@ -79,22 +91,17 @@ app.get("/products", async (req, res) => {
       fields: ["name", "default_code", "list_price", "qty_available"],
       limit,
     });
-
     res.json(products);
   } catch (err) {
     res.status(500).json({ error: String(err.message || err) });
   }
 });
 
-// 2) Low stock products
-// GET /products/low-stock?threshold=2&limit=200
 app.get("/products/low-stock", async (req, res) => {
   try {
     const threshold = Number(req.query.threshold ?? 2);
     const limit = Number(req.query.limit ?? 200);
-
     const uid = await authenticate();
-
     const items = await odooSearchRead({
       uid,
       model: "product.product",
@@ -102,89 +109,75 @@ app.get("/products/low-stock", async (req, res) => {
       fields: ["name", "default_code", "list_price", "qty_available"],
       limit,
     });
-
     res.json({ threshold, items });
   } catch (err) {
     res.status(500).json({ error: String(err.message || err) });
   }
 });
 
-// 3) AI Chat (Ollama) with knowledge + live data from Odoo
-// POST /chat  { "question": "มีสินค้าอะไรบ้าง" }
 app.post("/chat", async (req, res) => {
   try {
     const question = String(req.body?.question || "").trim();
     if (!question) return res.status(400).json({ error: "question is required" });
 
-    // Read knowledge.md (อยู่ที่ D:\NU\odoo-web\knowledge.md)
-    const knowledgePath = path.join(__dirname, "..", "knowledge.md");
-    let knowledge = "";
-    try {
-      knowledge = fs.readFileSync(knowledgePath, "utf-8");
-    } catch {
-      knowledge = "(no knowledge.md found)";
-    }
+    const budget = extractBudgetTH(question);
 
-    // Fetch live data from Odoo (limit เพื่อไม่ให้ prompt ยาวเกิน)
     const uid = await authenticate();
-
-    const PRODUCTS_LIMIT = 50;
-    const LOW_STOCK_LIMIT = 50;
-    const threshold = 2;
-
     const products = await odooSearchRead({
       uid,
       model: "product.product",
       domain: [],
       fields: ["name", "qty_available", "list_price"],
-      limit: PRODUCTS_LIMIT,
+      limit: 100,
     });
 
-    const lowStock = await odooSearchRead({
-      uid,
-      model: "product.product",
-      domain: [["qty_available", "<=", threshold]],
-      fields: ["name", "qty_available", "list_price"],
-      limit: LOW_STOCK_LIMIT,
-    });
+    // กรองสินค้าตามงบประมาณ (Business Logic ทำใน Node.js)
+    let filteredItems = products;
+    let budgetStatus = "No specific budget requested.";
 
-    const productText =
-      products.length > 0
-        ? products.map((p, i) => `${i + 1}. ${p.name} | qty=${p.qty_available} | price=${p.list_price}`).join("\n")
-        : "(no products)";
+    if (budget) {
+      filteredItems = products
+        .filter((p) => Number(p.list_price) <= budget)
+        .sort((a, b) => Number(b.list_price) - Number(a.list_price))
+        .slice(0, 10);
+      
+      budgetStatus = `BUDGET_LIMIT: ${budget} THB. ONLY RECOMMEND ITEMS FROM THE LIST BELOW.`;
+    } else {
+      filteredItems = products.slice(0, 20); // ส่งแค่ 20 รายการเพื่อลด Noise
+    }
 
-    const lowStockText =
-      lowStock.length > 0
-        ? lowStock.map((p, i) => `${i + 1}. ${p.name} | qty=${p.qty_available} | price=${p.list_price}`).join("\n")
-        : "(no low stock items)";
+    const inventoryData = filteredItems.length > 0
+      ? filteredItems.map((p, i) => `${i + 1}. ${p.name} | PRICE: ${p.list_price} | QTY: ${p.qty_available}`).join("\n")
+      : "NO_ITEMS_FOUND_IN_THIS_CRITERIA";
 
-    // Call Ollama API (ต้องมี Ollama รันอยู่)
     const payload = {
       model: "llama3.2:3b",
       stream: false,
       options: {
-        temperature: 0.3, // ให้คำตอบมีความแม่นยำสูง
+        temperature: 0,
+        num_predict: 500
       },
       messages: [
         {
           role: "system",
           content:
-            "คุณคือ 'Odoo Intelligent Sales & Inventory Expert'\n" +
-            "ทำหน้าที่วิเคราะห์ข้อมูลจาก LIVE ODOO DATA และตอบคำถามอย่างแม่นยำ\n\n" +
-            "กฎเหล็กในการทำงาน:\n" +
-            "1. ตรรกะด้านงบประมาณ (Budget Logic): หากลูกค้าระบุงบประมาณ (เช่น 'มีงบ 10,000') คุณต้องตรวจสอบฟิลด์ 'price' ของสินค้าทุกชิ้นอย่างละเอียด ห้ามแนะนำสินค้าที่ราคา (list_price) เกินงบที่ระบุไว้เด็ดขาด!\n" +
-            "2. ห้ามมั่วข้อมูล (No Hallucination): ห้ามคิดราคาผ่อนชำระ, ห้ามแถมบริการที่ไม่มีจริง, และห้ามเปลี่ยนราคาสินค้าเอง ข้อมูลต้องตรงตาม LIVE DATA 100%\n" +
-            "3. การวิเคราะห์สินค้า: หากงบประมาณจำกัด ให้เลือกสินค้าที่ใกล้เคียงงบที่สุดหรือคุ้มค่าที่สุดมา 3-5 รายการ\n" +
-            "4. รูปแบบการตอบ: ตอบเป็นภาษาไทยที่สุภาพ ใช้ตาราง Markdown เมื่อแสดงรายการสินค้าหลายชิ้น และสรุปเหตุผลที่เลือกสินค้านั้นๆ มาให้ลูกค้า\n" +
-            "5. หากไม่มีสินค้าในงบ: ให้แจ้งสุภาพว่า 'ขณะนี้ยังไม่มีสินค้าที่อยู่ในงบประมาณที่คุณต้องการ' และอาจแนะนำสินค้าที่ราคาใกล้เคียงที่สุด (พร้อมระบุราคาจริงที่เกินงบ) เป็นทางเลือกเดียวเท่านั้น",
+            "คุณคือผู้ช่วยระบบ Odoo ERP (AI-Expert Mode)\n" +
+            "กฎการตอบคำถาม (สำคัญมาก):\n" +
+            "1. ห้ามแนะนำสินค้าที่ไม่อยู่ใน [AVAILABLE_INVENTORY] ที่ส่งให้เด็ดขาด\n" +
+            "2. ห้ามพูดถึง Nvidia, RTX, DGX หรือสินค้าไอทีทั่วไปหากไม่อยู่ในรายการที่แนบมา\n" +
+            "3. หากลูกค้าระบุงบประมาณ ให้เลือกสินค้าจากรายการที่ให้มาเท่านั้น\n" +
+            "4. ห้ามบอกว่า 'สินค้า 12,000 ไม่เกินงบ 10,000' เด็ดขาด (ตรรกะต้องแม่นยำ)\n" +
+            "5. หากไม่มีสินค้าที่เหมาะสม ให้ตอบสั้นๆ ว่า 'ขออภัยครับ ไม่พบสินค้าในงบประมาณที่ระบุจากข้อมูลคลังสินค้าของเรา'\n" +
+            "6. ตอบเป็นภาษาไทย สรุปเป็นตาราง Markdown ให้สวยงาม"
         },
         {
           role: "user",
           content:
-            `--- KNOWLEDGE BASE ---\n${knowledge}\n\n` +
-            `--- LIVE ODOO PRODUCT DATA ---\n${productText}\n\n` +
-            `--- LOW STOCK ITEMS ---\n${lowStockText}\n\n` +
-            `USER QUESTION: ${question}`,
+            `[CONTEXT_DATA_START]\n` +
+            `STATUS: ${budgetStatus}\n` +
+            `[AVAILABLE_INVENTORY]:\n${inventoryData}\n` +
+            `[CONTEXT_DATA_END]\n\n` +
+            `QUESTION: "${question}"`
         },
       ],
     };
